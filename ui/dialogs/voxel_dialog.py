@@ -55,6 +55,10 @@ class VoxelDialog(QDialog):
             self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
 
         self._mesh_actor = None
+        self._auto_bbox = None        # last derived box (auto modes)
+        self._derived_half = None     # ... as half-size / center, for manual
+        self._derived_center = None
+        self._manual_touched = False  # True once the user types a manual box
         self._rebuild_timer = QTimer(self)
         self._rebuild_timer.setSingleShot(True)
         self._rebuild_timer.setInterval(120)
@@ -200,6 +204,7 @@ class VoxelDialog(QDialog):
             s.setSingleStep(5.0)
             s.setValue(30.0)
             s.valueChanged.connect(self._schedule_rebuild)
+            s.valueChanged.connect(self._mark_manual_touched)
             self._half_spins.append(s)
             mg.addWidget(s, 1, axis + 1)
         mg.addWidget(QLabel("Center:"), 2, 0)
@@ -212,6 +217,7 @@ class VoxelDialog(QDialog):
             c.setSingleStep(5.0)
             c.setValue(0.0)
             c.valueChanged.connect(self._schedule_rebuild)
+            c.valueChanged.connect(self._mark_manual_touched)
             self._center_spins.append(c)
             mg.addWidget(c, 2, axis + 1)
         mv.addWidget(self._manual_widget)
@@ -314,6 +320,9 @@ class VoxelDialog(QDialog):
             self._nbin_spins[i].setValue(self._cfg["nbin"][i])
             self._center_spins[i].setValue(self._cfg["center"][i])
         self._q_panel.set_quantities(self._cfg.get("qs", []))
+        # Loading the saved numbers is not a user edit: the first switch to
+        # manual may still start from the auto box.
+        self._manual_touched = False
 
         mode = self._cfg.get("mode", "all_geo")
         if mode == "volume":
@@ -323,6 +332,9 @@ class VoxelDialog(QDialog):
                 self._vol_cb.setCurrentIndex(idx)
             self._radio_volume.setChecked(True)
         elif mode == "manual":
+            # Saved manual numbers are the user's own: keep them on any
+            # later mode round-trip instead of re-seeding from the auto box.
+            self._manual_touched = True
             self._radio_manual.setChecked(True)
         else:
             self._radio_all.setChecked(True)
@@ -380,8 +392,37 @@ class VoxelDialog(QDialog):
                     if name and self._agent is not None else None)
             self._refresh_auto_bbox(bbox, name)
         else:
-            self._refresh_auto_bbox(None)
+            # Entering manual never moves the grid: the inputs start from the
+            # box the auto mode was showing, the user tweaks from there.
+            self._seed_manual_from_auto()
         self._schedule_rebuild()
+
+    def _mark_manual_touched(self):
+        self._manual_touched = True
+
+    def _seed_manual_from_auto(self):
+        """Fill the manual inputs with the currently derived auto box.
+
+        Only until the user edits them: after that their own numbers win, so
+        toggling the modes back and forth never throws away typed values.
+        """
+        if getattr(self, "_manual_touched", False):
+            return
+        half = getattr(self, "_derived_half", None)
+        center = getattr(self, "_derived_center", None)
+        if not half or not center:
+            return
+        # A tessellated, nominally symmetric model has its bbox centre a hair
+        # off the origin (0.05 mm on a 57 mm box). That is meshing noise, not
+        # a placement, so a centre within 1% of the half-size reads as 0/0/0
+        # and the manual box starts at the origin.
+        center = [0.0 if abs(c) < 0.01 * h else c for c, h in zip(center, half)]
+        for i in range(3):
+            for spin, val in ((self._half_spins[i], half[i]),
+                              (self._center_spins[i], center[i])):
+                spin.blockSignals(True)
+                spin.setValue(val)
+                spin.blockSignals(False)
 
     def _on_volume_changed(self):
         if self._mode() != "volume":
@@ -398,6 +439,10 @@ class VoxelDialog(QDialog):
         later be mapped back to world coordinates even in auto modes."""
         self._auto_bbox = None
         if not bbox or all(abs(v) < 1e-9 for v in bbox):
+            # No geometry (or no placed volume): drop the stale derived box so
+            # a later switch to manual cannot seed from an outdated extent.
+            self._derived_half = None
+            self._derived_center = None
             self._auto_label.setText(
                 f"Volume “{name}” contributes no box." if name
                 else "No placed geometry found yet.")

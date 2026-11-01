@@ -21,6 +21,25 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from core.mac_builder import DEFAULT_EVENTS, MAX_EVENTS
 
 
+class _EventSpinBox(QSpinBox):
+    """Events spin box whose "auto" state steps from the number it displays.
+
+    0 means "auto" and is painted as DEFAULT_EVENTS (setSpecialValueText), but
+    QSpinBox always steps the *stored* value, so the first wheel tick used to
+    land on a bare 1000: the readout jumped 10000 -> 1000 as if the default
+    were 0. Stepping now starts at the value actually on screen.
+    """
+
+    def __init__(self, auto_value, parent=None):
+        super().__init__(parent)
+        self._auto_value = int(auto_value)
+
+    def stepBy(self, steps):
+        if steps and self.value() == 0:
+            self.setValue(self._auto_value)
+        super().stepBy(steps)
+
+
 class CalculateSettingDialog(QDialog):
 
     close_requested = pyqtSignal()
@@ -62,7 +81,7 @@ class CalculateSettingDialog(QDialog):
         grid.addWidget(self._spin, 0, 1)
 
         grid.addWidget(QLabel("Number of events (/run/beamOn):"), 1, 0)
-        self._events = QSpinBox()
+        self._events = _EventSpinBox(DEFAULT_EVENTS)
         self._events.setRange(0, MAX_EVENTS)
         self._events.setSingleStep(1000)
         self._events.setValue(n_events)

@@ -15,14 +15,26 @@ in the geometry's own coordinate frame (mm). The field is sampled on the cell
 *boundary* lattice (nbin+1 points per axis at spacing 2h/n starting at
 center-half, with the edge cell value copied onto both envelope faces) so the
 coloured extent spans exactly center +/- half - no half-cell inset.
+
+The Interpolate button picks the shading: off (default) = one flat colour per
+cell (nearest), on = trilinear on an 8x refined copy of the same lattice. The
+refinement matters: trilinear on the raw boundary lattice pins each sample on
+the cell's *low* face, so a hot cell reads half a cell off-centre. Refining by
+K first shrinks that bias to spacing/(2K) while keeping the block extents.
+
+Hovering the volume reports the cell under the cursor. The pick is a ray march
+on the *cell* lattice (independent of the shading), it starts at the clip
+plane when Slice is on, and it returns the first cell that actually shows up
+in the render - i.e. the face the user is looking at.
 """
 
+import math
 import os
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QSlider, QButtonGroup, QWidget,
 )
 from vtkmodules.vtkRenderingCore import (
@@ -42,6 +54,13 @@ except ImportError:  # pragma: no cover
     from vtk.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
 from ui.vtk_widget import VtkWidget
+
+try:  # trilinear mode refines the lattice with numpy (vtk already ships it)
+    import numpy as np
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+except ImportError:  # pragma: no cover - trilinear then falls back to raw data
+    np = None
+    numpy_to_vtk = None
 
 _TYPE_UNITS = {  # colorbar unit fallback when the quantity carries none
     "energyDeposit": "MeV",
@@ -103,7 +122,18 @@ class VoxelFieldWidget(VtkWidget):
         # values transparent while the hot core renders nearly solid.
         self._opacity_profile = ((0.00, 0.00), (0.02, 0.06), (0.12, 0.28),
                                  (0.40, 0.62), (1.00, 1.00))
+        # Interpolate off = flat colour per cell (nearest). On = trilinear on
+        # an 8x refined lattice, see _render_image().
+        self._interp = False
+        self._cell_shape = None       # (nx, ny, nz) *cell* counts, = dims-1
+        self._cell_values = None      # flat per-sample scalars (x fastest)
+        # Hover readout (cell under the cursor).
+        self._tip = None
+        self._tip_key = None
+        self._tip_old_text = None
+        self._dragging = False
         super().__init__(parent)
+        self._install_hover_pick()
 
     # ── UI: toolbar subset (Slice / Ortho / Fit / X/Y/Z) ───────────────────
     def _build_ui(self):
@@ -124,6 +154,16 @@ class VoxelFieldWidget(VtkWidget):
         self._btn_clip.setToolTip("Cut geometry to reveal the field inside")
         self._btn_clip.clicked.connect(self._toggle_clip_panel)
         toolbar.addWidget(self._btn_clip, 1)
+
+        # Shading mode: flat cell blocks vs smooth trilinear.
+        self._btn_interp = QPushButton("Interpolate")
+        self._btn_interp.setCheckable(True)
+        self._btn_interp.setToolTip(
+            "Trilinear shading instead of one flat colour per cell.\n"
+            "The field is refined 8x first, so a hot cell stays centred on\n"
+            "its own cell instead of drifting towards its low face.")
+        self._btn_interp.clicked.connect(self._toggle_interp)
+        toolbar.addWidget(self._btn_interp, 1)
 
         fit = QPushButton("Fit All")
         fit.setToolTip("Fit the whole scene")
@@ -148,15 +188,15 @@ class VoxelFieldWidget(VtkWidget):
 
         # Taller buttons; the equal stretch factors above make the left block
         # grow with the window instead of hugging the left edge.
-        for w in (self._btn_clip, fit, self._btn_proj,
+        for w in (self._btn_clip, self._btn_interp, fit, self._btn_proj,
                   *self._axis_group.buttons()):
             w.setMinimumHeight(30)
 
         # Field-volume opacity (right side): 100% = fully solid, 90% = the
         # default "nearly opaque" look the result window opens with. The
-        # trailing spacer matches the six button weights so the buttons take
-        # about half of the window width.
-        toolbar.addStretch(6)
+        # trailing spacer matches the button weights (7 buttons) so the buttons
+        # take about half of the window width.
+        toolbar.addStretch(7)
         op_label = QLabel("Opacity")
         toolbar.addWidget(op_label)
         self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
@@ -278,6 +318,9 @@ class VoxelFieldWidget(VtkWidget):
             self._colorbar = None
         self._volume_mapper = None
         self._image = None
+        self._cell_values = None
+        self._cell_shape = None
+        self._hide_tip()
 
     def set_field(self, values, shape, origin, spacing,
                   vmin, vmax, title, unit=""):
@@ -306,6 +349,10 @@ class VoxelFieldWidget(VtkWidget):
             arr.SetValue(k, float(values[k]))
         img.GetPointData().SetScalars(arr)
         self._image = img
+        # Cell counts, not sample counts: dims = nbin+1, so the renderable
+        # cell index range is 0..dims-2 and cell i covers sample i..i+1.
+        self._cell_shape = (max(1, nx - 1), max(1, ny - 1), max(1, nz - 1))
+        self._cell_values = [float(v) for v in values[:total]]
 
         if vmax <= vmin:
             vmax = vmin + 1.0
@@ -320,9 +367,9 @@ class VoxelFieldWidget(VtkWidget):
             ctf.AddRGBPoint(vmin + frac * (vmax - vmin), *rgb)
 
         mapper = vtkFixedPointVolumeRayCastMapper()
-        mapper.SetInputData(img)
+        mapper.SetInputData(self._render_image())
         prop = vtkVolumeProperty()
-        prop.SetInterpolationTypeToLinear()
+        self._apply_interp_to_prop(prop)
         prop.ShadeOff()
         prop.SetColor(ctf)
         self._volume_prop = prop
@@ -392,6 +439,323 @@ class VoxelFieldWidget(VtkWidget):
                     b_all[k] = 0.0
         self._cube_axes.SetBounds(b_all)
         self._clip_bounds = b_all
+
+    # ── shading mode: flat cells (nearest) / trilinear ────────────────────
+    # Why the refinement: the lattice has one sample per cell *boundary*, and
+    # a volume renderer treats every sample as the low corner of a voxel. Under
+    # trilinear shading a cell's value therefore peaks on its low face, i.e.
+    # half a cell short of the cell centre (measured: -0.506 cell). Refining
+    # the same lattice K times with nearest first shrinks that bias to
+    # spacing/(2K) (~0.06 cell at K=8) without moving the block extents.
+    _INTERP_FACTOR = 8
+    _INTERP_MAX_POINTS = 8_000_000   # refined lattice budget (memory)
+
+    def _apply_interp_to_prop(self, prop):
+        if prop is None:
+            return
+        if self._interp:
+            prop.SetInterpolationTypeToLinear()
+        else:
+            prop.SetInterpolationTypeToNearest()
+
+    def _render_image(self):
+        """The vtkImageData handed to the volume mapper (raw or refined)."""
+        raw = self._image
+        if raw is None or not self._interp:
+            return raw
+        return self._refined_image(raw) or raw
+
+    def _refined_image(self, raw):
+        """K-times nearest refinement of the cell lattice, or None.
+
+        np.repeat keeps every cell aligned to its own k samples and the extra
+        edge sample (mode="edge") keeps dims = K*nbin+1, so origin/spacing and
+        the cell -> voxel mapping are unchanged (no half-cell drift, unlike
+        vtkImageResample, which resamples the samples' *centres*).
+        """
+        if np is None or numpy_to_vtk is None or not self._cell_values:
+            return None
+        nx, ny, nz = raw.GetDimensions()
+        k = self._INTERP_FACTOR
+        while k > 1 and (k * nx) * (k * ny) * (k * nz) > self._INTERP_MAX_POINTS:
+            k -= 1
+        if k <= 1:
+            return None
+        try:
+            a = np.asarray(self._cell_values, dtype=np.float64)
+            a = a.reshape(nz, ny, nx)
+            # Drop the duplicated upper-face samples first: they sit on the
+            # envelope and own no cell, so repeating them would grow the box
+            # by one cell. After the repeat + one edge sample the refined
+            # lattice is K*nbin+1 points -> exactly the same physical extent,
+            # and refined voxel m covers cell m//K.
+            a = a[:-1, :-1, :-1]
+            for axis in (0, 1, 2):
+                a = np.repeat(a, k, axis=axis)
+            a = np.pad(a, ((0, 1), (0, 1), (0, 1)), mode="edge")
+            sp = raw.GetSpacing()
+            org = raw.GetOrigin()
+            img = vtkImageData()
+            img.SetDimensions(int(a.shape[2]), int(a.shape[1]), int(a.shape[0]))
+            img.SetSpacing(sp[0] / k, sp[1] / k, sp[2] / k)
+            img.SetOrigin(org[0], org[1], org[2])
+            img.GetPointData().SetScalars(
+                numpy_to_vtk(np.ascontiguousarray(a.ravel()), deep=1))
+            return img
+        except (ValueError, TypeError):  # pragma: no cover - shape mismatch
+            return None
+
+    def _toggle_interp(self, checked=False):
+        """Interpolate button: swap the shading without rebuilding the scene."""
+        self._interp = bool(self._btn_interp.isChecked())
+        self._hide_tip()
+        mapper = self._volume_mapper
+        if mapper is not None:
+            rendered = self._render_image()
+            if rendered is not None:
+                mapper.SetInputData(rendered)
+            self._apply_interp_to_prop(self._volume_prop)
+        self.render()
+
+    # ── hover readout: cell under the cursor ───────────────────────────────
+    def _install_hover_pick(self):
+        iren = None
+        try:
+            iren = self._vtk_interactor.GetRenderWindow().GetInteractor()
+        except AttributeError:  # pragma: no cover - widget not built yet
+            return
+        if iren is None:
+            return
+        iren.AddObserver("MouseMoveEvent", self._on_mouse_move)
+        iren.AddObserver("LeaveEvent", self._on_leave)
+        for ev in ("LeftButtonPressEvent", "MiddleButtonPressEvent",
+                   "RightButtonPressEvent"):
+            iren.AddObserver(ev, self._on_mouse_press)
+        for ev in ("LeftButtonReleaseEvent", "MiddleButtonReleaseEvent",
+                   "RightButtonReleaseEvent"):
+            iren.AddObserver(ev, self._on_mouse_release)
+
+    def _on_mouse_press(self, _obj=None, _evt=None):
+        # Any drag (rotate / pan / zoom) hides the readout; picking resumes as
+        # soon as the buttons are up again - see _buttons_down().
+        self._hide_tip()
+
+    def _on_mouse_release(self, _obj=None, _evt=None):
+        self._dragging = False
+
+    def _on_leave(self, _obj=None, _evt=None):
+        self._dragging = False
+        self._hide_tip()
+
+    @staticmethod
+    def _buttons_down():
+        """True while a mouse button is held.
+
+        Asked of Qt instead of latching press/release events: a release that
+        is swallowed (drag ending outside the widget, a click that turns into
+        a camera move) used to leave the viewer convinced a button was still
+        down, which killed the readout for the rest of the session.
+        """
+        return QApplication.mouseButtons() != Qt.MouseButton.NoButton
+
+    def _on_mouse_move(self, obj=None, _evt=None):
+        if self._image is None or self._volume is None:
+            return
+        if self._buttons_down():
+            self._dragging = True
+            self._hide_tip()
+            return
+        try:
+            x, y = obj.GetEventPosition()
+        except (AttributeError, TypeError):
+            return
+        hit = self._pick(x, y)
+        if hit is None:
+            self._hide_tip()
+            return
+        i, j, k, v = hit
+        lab = self._tip_label()
+        text = self._tip_text(i, j, k, v)
+        if (i, j, k) != self._tip_key or text != self._tip_old_text:
+            self._tip_key = (i, j, k)
+            self._tip_old_text = text
+            lab.setText(text)
+            lab.adjustSize()
+        self._place_tip(lab, x, y)
+        # A VTK render repaints straight onto the widget's native window and
+        # wipes whatever Qt painted there, so the tip is a real top-level
+        # tooltip window (see _tip_label) and is re-shown on every move.
+        lab.show()
+        lab.raise_()
+
+    def _tip_label(self):
+        if self._tip is None:
+            # ToolTip (a top-level window, not a child widget): VTK renders
+            # OpenGL straight into the interactor's native window, which
+            # erases child-widget pixels on every camera move or clip change.
+            lab = QLabel(self._vtk_interactor, Qt.WindowType.ToolTip)
+            lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                             True)
+            lab.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating,
+                             True)
+            lab.setStyleSheet(
+                "QLabel { background: rgba(18, 18, 26, 232); color: #f2f2f7;"
+                " border: 1px solid #6a6a86; border-radius: 4px;"
+                " padding: 4px 7px; font-size: 12px; }")
+            lab.hide()
+            self._tip = lab
+        return self._tip
+
+    def _tip_text(self, i, j, k, v):
+        sp = self._image.GetSpacing()
+        org = self._image.GetOrigin()
+        cx = org[0] + (i + 0.5) * sp[0]
+        cy = org[1] + (j + 0.5) * sp[1]
+        cz = org[2] + (k + 0.5) * sp[2]
+        unit = f" {self._unit}" if self._unit else ""
+        return (f"cell ({i}, {j}, {k})\n"
+                f"{v:.4g}{unit}\n"
+                f"x {cx:.2f}  y {cy:.2f}  z {cz:.2f} mm")
+
+    def _hide_tip(self):
+        self._tip_key = None
+        self._tip_old_text = None
+        if self._tip is not None and self._tip.isVisible():
+            self._tip.hide()
+
+    def _place_tip(self, lab, x, y):
+        iren = self._vtk_interactor
+        rw = iren.GetRenderWindow()
+        w_px, h_px = rw.GetSize()
+        if w_px <= 0 or h_px <= 0:
+            return
+        # VTK display coords are device pixels with a bottom-left origin; the
+        # tooltip wants global screen coords with a top-left origin.
+        sx = iren.width() / float(w_px)
+        sy = iren.height() / float(h_px)
+        qx = int(x * sx) + 16
+        qy = int((h_px - y) * sy) + 16
+        qx = max(0, min(qx, iren.width() - lab.width() - 2))
+        qy = max(0, min(qy, iren.height() - lab.height() - 2))
+        lab.move(iren.mapToGlobal(QPoint(qx, qy)))
+
+    def _pick(self, x, y):
+        """Cell under display point (x, y) -> (i, j, k, value) or None.
+
+        Marches the camera ray through the *cell* lattice (same grid the
+        renderer uses, independent of the Interpolate setting), starting at
+        the Slice clip plane when it is active, and stops at the first cell
+        the render actually shows - the face the user is looking at.
+        """
+        img = self._image
+        ren = self._scene.renderer if self._scene else None
+        if img is None or ren is None or self._cell_values is None:
+            return None
+        near = self._display_to_world(ren, x, y, 0.0)
+        far = self._display_to_world(ren, x, y, 1.0)
+        dx, dy, dz = (far[0] - near[0], far[1] - near[1], far[2] - near[2])
+        norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if norm <= 0:
+            return None
+        d = (dx / norm, dy / norm, dz / norm)
+        t0, t1 = self._ray_box(near, d, img.GetBounds())
+        if t1 <= t0:
+            return None
+        span = self._clip_entry(near, d, t0, t1)
+        if span is None:
+            return None
+        t0, t1 = span
+
+        sp = img.GetSpacing()
+        org = img.GetOrigin()
+        nx, ny, nz = img.GetDimensions()
+        ncx, ncy, ncz = self._cell_shape
+        step = 0.5 * min(abs(sp[0]), abs(sp[1]), abs(sp[2]))
+        if step <= 0:
+            return None
+        nstep = int((t1 - t0) / step) + 1
+        if nstep > 4096:                 # very large box: keep the UI responsive
+            step = (t1 - t0) / 4096.0
+            nstep = 4096
+        vals = self._cell_values
+        pw = None
+        if self._volume_prop is not None:
+            pw = self._volume_prop.GetScalarOpacity()
+        first = None
+        t = t0 + 1e-6 * step
+        for _ in range(nstep):
+            px = near[0] + d[0] * t
+            py = near[1] + d[1] * t
+            pz = near[2] + d[2] * t
+            i = int(math.floor((px - org[0]) / sp[0]))
+            j = int(math.floor((py - org[1]) / sp[1]))
+            k = int(math.floor((pz - org[2]) / sp[2]))
+            i = min(max(i, 0), ncx - 1)
+            j = min(max(j, 0), ncy - 1)
+            k = min(max(k, 0), ncz - 1)
+            v = vals[i + nx * (j + ny * k)]
+            if first is None:
+                first = (i, j, k, v)
+            # Skip cells that render as (almost) nothing: the eye sees the
+            # first one with real opacity, not the empty slab in front of it.
+            if pw is None or pw.GetValue(v) >= 0.02:
+                return (i, j, k, v)
+            t += step
+        return first
+
+    def _clip_entry(self, o, d, t0, t1):
+        """Tighten the ray interval by the active Slice plane.
+
+        Returns None when nothing survives, otherwise (t0, t1). VTK keeps the
+        half-space where the plane's implicit function is positive, which is
+        the side its normal points to.
+        """
+        plane = getattr(self, "_clip_plane", None)
+        if not getattr(self, "_clip_active", False) or plane is None:
+            return (t0, t1)
+        if not getattr(self, "_clip_bounds", None):
+            return (t0, t1)
+        o0 = plane.GetOrigin()
+        nr = plane.GetNormal()
+        den = d[0] * nr[0] + d[1] * nr[1] + d[2] * nr[2]
+        f0 = ((o[0] - o0[0]) * nr[0] + (o[1] - o0[1]) * nr[1]
+              + (o[2] - o0[2]) * nr[2])
+        if abs(den) < 1e-12:
+            return None if f0 < 0 else (t0, t1)
+        tp = -f0 / den
+        if den > 0:          # f grows along the ray: keep t >= tp
+            t0 = max(t0, tp)
+        else:                # keep t <= tp
+            t1 = min(t1, tp)
+        if t1 <= t0:
+            return None
+        return (t0, t1)
+
+    @staticmethod
+    def _ray_box(o, d, b):
+        """Slab test against vtkImageData bounds -> (t_enter, t_exit)."""
+        t0, t1 = -1e30, 1e30
+        for a in range(3):
+            lo, hi = b[2 * a], b[2 * a + 1]
+            if abs(d[a]) < 1e-12:
+                if o[a] < lo or o[a] > hi:
+                    return (1.0, 0.0)
+                continue
+            ta = (lo - o[a]) / d[a]
+            tb = (hi - o[a]) / d[a]
+            if ta > tb:
+                ta, tb = tb, ta
+            t0 = max(t0, ta)
+            t1 = min(t1, tb)
+        return (t0, t1)
+
+    @staticmethod
+    def _display_to_world(ren, x, y, z):
+        ren.SetDisplayPoint(float(x), float(y), float(z))
+        ren.DisplayToWorld()
+        p = ren.GetWorldPoint()
+        w = p[3] if abs(p[3]) > 1e-12 else 1.0
+        return (p[0] / w, p[1] / w, p[2] / w)
 
     # ── field-volume opacity ──────────────────────────────────────────────
     def _on_opacity_changed(self, value: int):
