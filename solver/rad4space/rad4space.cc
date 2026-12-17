@@ -42,9 +42,10 @@ int main(int argc, char** argv)
   if (argc == 1) ui = new G4UIExecutive(argc, argv, "Qt");
 
   // Construct the run manager.
-  //   argv[2] : thread count (MT/tasking, default) or "serial"
-  //   (serial is needed for /score/create/realWorldLogVol scoring,
-  //    which is not recorded correctly in multi-threaded mode)
+  //   argv[2] : optional. "serial" forces the serial run manager; an integer
+  //   sets the worker count. When omitted, the default run manager is used
+  //   and the thread count may still be set by /run/numberOfThreads in run.mac.
+  //   Command-based scoring results from worker threads are merged by Geant4.
   G4RunManagerType rmType = G4RunManagerType::Default;
   G4int nThreads = G4Threading::G4GetNumberOfCores();
   if (argc == 3)
