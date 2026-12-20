@@ -3,7 +3,7 @@ VtkSolidFactory - VTK Solid Factory
 
 Converts parsed GDML solid parameters to vtkActor. Supports:
   - box -> vtkCubeSource
-  - sphere -> vtkSphereSource
+  - sphere -> vtkSphereSource (solid ball), hand-built shell for rmin > 0
   - tube -> vtkCylinderSource + vtkCylinderSource (inner/outer cylinder boolean subtract)
   - tessellated -> vtkPolyData (triangle mesh direct construction)
 
@@ -22,7 +22,11 @@ from vtkmodules.vtkFiltersSources import (
     vtkCylinderSource,
     vtkParametricFunctionSource,
 )
-from vtkmodules.vtkFiltersModeling import vtkLinearExtrusionFilter
+from vtkmodules.vtkFiltersModeling import (
+    vtkLinearExtrusionFilter,
+    vtkRotationalExtrusionFilter,
+)
+from vtkmodules.vtkFiltersCore import vtkAppendPolyData, vtkTriangleFilter
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
     vtkPolyDataMapper,
@@ -80,14 +84,13 @@ class VtkSolidFactory:
             return
         self._initialized = True
 
-        # Geometry cache: geometry key -> vtkPolyDataMapper. Multiple physical
-        # instances of the same source volume share a single polydata/mapper,
-        # which avoids repeated tessellation, repeated VBO uploads and
-        # per-actor shader recompilation. For files containing tens of
-        # thousands of placements (e.g. g4e with 16k physvols), duplicated
-        # geometry was the main cause of both rendering lag and slow
-        # scene construction.
-        self._geometry_cache: Dict[tuple, vtkPolyDataMapper] = {}
+        # Geometry cache: geometry key -> vtkPolyData. Multiple physical
+        # instances of the same source volume share the tessellated polydata
+        # (avoiding repeated tessellation), while each actor gets its own
+        # mapper. Sharing one mapper across actors is unsafe: per-actor states
+        # such as selection edge visibility can crash VTK OpenGL2 when one
+        # actor enables edges and another actor sharing the mapper does not.
+        self._geometry_cache: Dict[tuple, vtkPolyData] = {}
 
     # ==================== Main creation interface ====================
 
@@ -101,10 +104,12 @@ class VtkSolidFactory:
         Returns:
             vtkActor object, or None if creation fails
         """
-        mapper = self._get_shared_mapper(node)
-        if mapper is None:
+        poly_data = self._get_shared_polydata(node)
+        if poly_data is None:
             return None
 
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly_data)
         actor = vtkActor()
         actor.SetMapper(mapper)
 
@@ -129,7 +134,7 @@ class VtkSolidFactory:
 
         return actor
 
-    # ==================== Shared geometry / mapper cache ====================
+    # ==================== Shared geometry cache ====================
 
     def clear_cache(self) -> None:
         """Clear the geometry cache (called before every full rebuild to
@@ -164,9 +169,9 @@ class VtkSolidFactory:
                 parts.append((k, type(v).__name__, id(v)))
         return tuple(parts)
 
-    def _get_shared_mapper(self, node: GdmlNode) -> Optional[vtkPolyDataMapper]:
-        """Return the mapper for a node's geometry; instances sharing the same
-        geometry also share the same polydata + mapper."""
+    def _get_shared_polydata(self, node: GdmlNode) -> Optional[vtkPolyData]:
+        """Return the polydata for a node's geometry; instances sharing the
+        same geometry share the tessellated polydata only (not the mapper)."""
         key = self._geometry_key(node)
         if key is not None:
             cached = self._geometry_cache.get(key)
@@ -177,11 +182,9 @@ class VtkSolidFactory:
         if poly_data is None:
             return None
 
-        mapper = vtkPolyDataMapper()
-        mapper.SetInputData(poly_data)
         if key is not None:
-            self._geometry_cache[key] = mapper
-        return mapper
+            self._geometry_cache[key] = poly_data
+        return poly_data
 
     def _build_polydata(self, node: GdmlNode) -> Optional[vtkPolyData]:
         """Build the geometry polydata for the given solid type (the low-level
@@ -223,7 +226,7 @@ class VtkSolidFactory:
         return source.GetOutput()
 
     def _create_sphere(self, params: Dict[str, float]) -> vtkPolyData:
-        """Create a sphere solid"""
+        """Create a sphere solid or a hollow spherical shell."""
         rmax = params.get("rmax", 1.0)
         rmin = params.get("rmin", 0.0)
         startphi = params.get("startphi", 0.0)
@@ -231,27 +234,129 @@ class VtkSolidFactory:
         starttheta = params.get("starttheta", 0.0)
         deltatheta = params.get("deltatheta", 180.0)
 
-        # VTK vtkSphereSource only supports full spheres or longitude/latitude slices
-        # For hollow spheres (rmin > 0), simplified: outer sphere only
+        # A GDML sphere with rmin > 0 is a shell. vtkSphereSource draws only
+        # one radius, so a shell must be built as two walls plus cut faces.
+        if rmin > 0 and rmin < rmax:
+            return self._create_sphere_shell(rmin, rmax, startphi, deltaphi,
+                                             starttheta, deltatheta)
+
         source = vtkSphereSource()
         source.SetRadius(rmax)
         source.SetThetaResolution(self.THETA_RESOLUTION)
         source.SetPhiResolution(self.PHI_RESOLUTION)
 
-        # Handle angle ranges
-        # VTK ThetaRange is longitude (0-360), PhiRange is latitude (0-180)
+        # VTK ThetaRange is longitude (0-360), PhiRange is latitude (0-180).
         source.SetStartTheta(startphi)
         source.SetEndTheta(startphi + deltaphi)
         source.SetStartPhi(starttheta)
         source.SetEndPhi(starttheta + deltatheta)
 
         source.Update()
-
-        if rmin > 0:
-            # Inner hole processing: could add vtkBooleanOperationPolyDataFilter here
-            pass
-
         return source.GetOutput()
+
+    def _create_sphere_shell(self, rmin: float, rmax: float,
+                             startphi: float, deltaphi: float,
+                             starttheta: float, deltatheta: float) -> vtkPolyData:
+        """Build the shell between rmin and rmax: two walls plus cut faces."""
+        r0 = max(min(rmin, rmax), 0.0)
+        dphi = max(min(deltaphi, 360.0), 0.0)
+        dtheta = max(min(deltatheta, 180.0), 0.0)
+        full_phi = abs(dphi - 360.0) < 0.001
+
+        n_k = max(8, int(round(self.THETA_RESOLUTION * dphi / 360.0)))
+        n_j = max(4, int(round(self.PHI_RESOLUTION * dtheta / 180.0)))
+        n_col = n_k if full_phi else n_k + 1
+
+        points = vtkPoints()
+        polys = vtkCellArray()
+
+        def emit(a: int, b: int, c: int) -> None:
+            if a == b or b == c or a == c:
+                return
+            polys.InsertNextCell(3, (a, b, c))
+
+        def quad(p: int, q: int, r: int, s: int) -> None:
+            emit(p, q, r)
+            emit(p, r, s)
+
+        def theta_at(j: int) -> float:
+            return math.radians(starttheta + dtheta * j / n_j)
+
+        def phi_at(k: int) -> float:
+            return math.radians(dphi * k / n_k)
+
+        def grid(radius: float) -> List[List[int]]:
+            rows: List[List[int]] = []
+            for j in range(n_j + 1):
+                th = theta_at(j)
+                st, ct = math.sin(th), math.cos(th)
+                if abs(st) < 1e-12:
+                    idx = points.GetNumberOfPoints()
+                    points.InsertNextPoint(0.0, 0.0, radius * ct)
+                    rows.append([idx] * n_col)
+                    continue
+                row = []
+                for k in range(n_col):
+                    ph = phi_at(k)
+                    row.append(points.InsertNextPoint(
+                        radius * st * math.cos(ph),
+                        radius * st * math.sin(ph),
+                        radius * ct))
+                rows.append(row)
+            return rows
+
+        outer = grid(rmax)
+        inner = grid(r0)
+
+        # Outer wall (normals +r) and inner wall (normals -r).
+        for j in range(n_j):
+            for k in range(n_k):
+                k2 = (k + 1) % n_col if full_phi else k + 1
+                quad(outer[j][k], outer[j + 1][k],
+                     outer[j + 1][k2], outer[j][k2])
+                quad(inner[j][k], inner[j][k2],
+                     inner[j + 1][k2], inner[j + 1][k])
+
+        # Flat faces where starttheta / deltatheta cut the shell.
+        for j, is_top in ((0, True), (n_j, False)):
+            if abs(math.sin(theta_at(j))) < 1e-12:
+                continue
+            for k in range(n_k):
+                k2 = (k + 1) % n_col if full_phi else k + 1
+                if is_top:
+                    quad(outer[j][k], inner[j][k],
+                         inner[j][k2], outer[j][k2])
+                else:
+                    quad(outer[j][k], outer[j][k2],
+                         inner[j][k2], inner[j][k])
+
+        # Flat faces where startphi / deltaphi cut the shell.
+        if not full_phi:
+            for k in (0, n_col - 1):
+                for j in range(n_j):
+                    o0, o1 = outer[j][k], outer[j + 1][k]
+                    i0, i1 = inner[j][k], inner[j + 1][k]
+                    if k == 0:
+                        quad(o0, i0, i1, o1)
+                    else:
+                        quad(o0, o1, i1, i0)
+
+        pd = vtkPolyData()
+        pd.SetPoints(points)
+        pd.SetPolys(polys)
+        if abs(startphi) > 1e-9:
+            return self._rotate_z(pd, startphi)
+        return pd
+
+    def _rotate_z(self, pd: vtkPolyData, angle_deg: float) -> vtkPolyData:
+        """Spin a polydata about +Z (startphi of a revolved solid)."""
+        t = vtkTransform()
+        t.RotateZ(angle_deg)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(pd)
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
 
     def _create_torus(self, params: Dict[str, float]) -> vtkPolyData:
         """Create a torus solid using vtkParametricTorus"""
@@ -320,7 +425,7 @@ class VtkSolidFactory:
         return tfilter.GetOutput()
 
     def _create_tube(self, params: Dict[str, float]) -> vtkPolyData:
-        """Create a tube solid (cylindrical pipe) using manual mesh."""
+        """Create a tube solid (solid or hollow cylinder, full or partial)."""
         rmin = params.get("rmin", 0.0)
         rmax = params.get("rmax", 1.0)
         z = params.get("z", 1.0)
@@ -331,14 +436,21 @@ class VtkSolidFactory:
         h = z
         n = self.THETA_RESOLUTION
 
-        if rmin <= 0:
-            # Solid cylinder: use VTK source (fast, no boolean needed)
+        if rmin <= 0 and is_full:
+            # Solid cylinder: VTK source is watertight and cheap, but its axis
+            # is +Y while a GDML tube is centred on +Z.
             source = vtkCylinderSource()
             source.SetRadius(rmax)
             source.SetHeight(h)
             source.SetResolution(n)
+            source.CappingOn()
             source.Update()
-            return source.GetOutput()
+            return self._y_to_z(source.GetOutput())
+
+        if not is_full:
+            # Partial tube: revolve the radial profile to get walls, caps and
+            # the two flat phi faces.
+            return self._create_partial_tube(rmin, rmax, h, startphi, deltaphi)
 
         # --- Hollow tube: build mesh manually ---
         points = vtkPoints()
@@ -346,9 +458,7 @@ class VtkSolidFactory:
         zh = h * 0.5
 
         def angle(t):
-            if is_full:
-                return 2.0 * math.pi * t
-            return math.radians(startphi + t * deltaphi)
+            return 2.0 * math.pi * t
 
         # Outer wall: bottom ring (z=-zh) -> top ring (z=+zh)
         for side in range(2):
@@ -376,33 +486,82 @@ class VtkSolidFactory:
             triangles.InsertNextCell(3, [b1, t1, t0])
 
         # End caps (full 360 only)
-        if is_full:
-            band_off = inner_off + 2 * (n + 1)
-            for cap_side in range(2):
-                zpos = -zh if cap_side == 0 else zh
-                o_start = band_off
-                for j in range(n + 1):
-                    a = angle(j / n)
-                    points.InsertNextPoint(rmax * math.cos(a), rmax * math.sin(a), zpos)
-                i_start = points.GetNumberOfPoints()
-                for j in range(n + 1):
-                    a = angle(j / n)
-                    points.InsertNextPoint(rmin * math.cos(a), rmin * math.sin(a), zpos)
-                for j in range(n):
-                    o0, o1 = o_start + j, o_start + j + 1
-                    i0, i1 = i_start + j, i_start + j + 1
-                    if cap_side == 0:  # bottom, normal -Z
-                        triangles.InsertNextCell(3, [o0, o1, i0])
-                        triangles.InsertNextCell(3, [o1, i1, i0])
-                    else:  # top, normal +Z
-                        triangles.InsertNextCell(3, [o0, i0, o1])
-                        triangles.InsertNextCell(3, [o1, i0, i1])
-                band_off = i_start + n + 1
+        band_off = inner_off + 2 * (n + 1)
+        for cap_side in range(2):
+            zpos = -zh if cap_side == 0 else zh
+            o_start = band_off
+            for j in range(n + 1):
+                a = angle(j / n)
+                points.InsertNextPoint(rmax * math.cos(a), rmax * math.sin(a), zpos)
+            i_start = points.GetNumberOfPoints()
+            for j in range(n + 1):
+                a = angle(j / n)
+                points.InsertNextPoint(rmin * math.cos(a), rmin * math.sin(a), zpos)
+            for j in range(n):
+                o0, o1 = o_start + j, o_start + j + 1
+                i0, i1 = i_start + j, i_start + j + 1
+                if cap_side == 0:
+                    triangles.InsertNextCell(3, [o0, o1, i0])
+                    triangles.InsertNextCell(3, [o1, i1, i0])
+                else:
+                    triangles.InsertNextCell(3, [o0, i0, o1])
+                    triangles.InsertNextCell(3, [o1, i0, i1])
+            band_off = i_start + n + 1
 
         pd = vtkPolyData()
         pd.SetPoints(points)
         pd.SetPolys(triangles)
         return pd
+
+    def _y_to_z(self, pd: vtkPolyData) -> vtkPolyData:
+        """Rotate a mesh whose axis follows +Y onto the GDML tube axis (+Z)."""
+        t = vtkTransform()
+        t.RotateX(90.0)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(pd)
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
+
+    def _create_partial_tube(self, rmin: float, rmax: float, h: float,
+                             startphi: float, deltaphi: float) -> vtkPolyData:
+        """Revolve a radial (r, z) profile -> wedge of a tube with caps."""
+        r0 = max(rmin, 0.0)
+        zh = h * 0.5
+        n = max(3, int(round(self.THETA_RESOLUTION * deltaphi / 360.0)))
+
+        loop = [(r0, -zh), (rmax, -zh), (rmax, zh), (r0, zh)]
+        points = vtkPoints()
+        for r, zz in loop:
+            points.InsertNextPoint(r, 0.0, zz)
+        lines = vtkCellArray()
+        for i in range(len(loop)):
+            lines.InsertNextCell(2)
+            lines.InsertCellPoint(i)
+            lines.InsertCellPoint((i + 1) % len(loop))
+
+        profile = vtkPolyData()
+        profile.SetPoints(points)
+        profile.SetLines(lines)
+
+        revolve = vtkRotationalExtrusionFilter()
+        revolve.SetInputData(profile)
+        revolve.SetResolution(n)
+        revolve.SetAngle(deltaphi)
+        revolve.SetCapping(True)
+        revolve.Update()
+
+        tri = vtkTriangleFilter()
+        tri.SetInputData(revolve.GetOutput())
+        tri.Update()
+
+        t = vtkTransform()
+        t.RotateZ(startphi)
+        f = vtkTransformPolyDataFilter()
+        f.SetInputData(tri.GetOutput())
+        f.SetTransform(t)
+        f.Update()
+        return f.GetOutput()
 
     def _create_cone(self, params: Dict[str, float]) -> vtkPolyData:
         """Create a cone solid (G4Cons)"""
@@ -440,11 +599,12 @@ class VtkSolidFactory:
                 seg_source.SetResolution(self.THETA_RESOLUTION // 4)
                 seg_source.Update()
 
-                # Translate each segment
+                # Segment centre, then rotate the +Y source axis onto +Z
                 from vtkmodules.vtkCommonTransforms import vtkTransform
                 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
                 transform = vtkTransform()
-                transform.Translate(0, 0, z0)
+                transform.Translate(0, 0, z0 + h * 0.5)
+                transform.RotateX(90.0)
                 tfilter = vtkTransformPolyDataFilter()
                 tfilter.SetInputData(seg_source.GetOutput())
                 tfilter.SetTransform(transform)
