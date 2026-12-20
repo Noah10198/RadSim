@@ -9,14 +9,16 @@ fall back to the automatically detected repository / Qt6 paths.
 import os
 
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QFileDialog,
+    QApplication, QCheckBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QFileDialog,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 
+from core.remote_backend import ssh_exec
 from core.solver_config import (
-    default_results_root, get_qt_bin_dir, get_results_root, get_solver_path,
-    set_qt_bin_dir, set_results_root, set_solver_path)
+    default_remote_key, default_results_root, get_qt_bin_dir, get_remote_config,
+    get_results_root, get_solver_path, set_qt_bin_dir, set_remote_config,
+    set_results_root, set_solver_path)
 
 
 class SolverSettingDialog(QDialog):
@@ -48,9 +50,9 @@ class SolverSettingDialog(QDialog):
         self._path_edit.setPlaceholderText("rad4space.exe (or the equivalent name)")
         row.addWidget(self._path_edit, 1)
 
-        browse_btn = QPushButton("Browse…")
-        browse_btn.clicked.connect(self._on_browse)
-        row.addWidget(browse_btn)
+        self._browse_btn = QPushButton("Browse…")
+        self._browse_btn.clicked.connect(self._on_browse)
+        row.addWidget(self._browse_btn)
         layout.addLayout(row)
 
         self._info = QLabel("")
@@ -73,9 +75,9 @@ class SolverSettingDialog(QDialog):
         self._qt_edit.setPlaceholderText("…\\msvc2022_64\\bin (Qt6 DLLs)")
         qt_row.addWidget(self._qt_edit, 1)
 
-        qt_browse_btn = QPushButton("Browse…")
-        qt_browse_btn.clicked.connect(self._on_browse_qt)
-        qt_row.addWidget(qt_browse_btn)
+        self._qt_browse_btn = QPushButton("Browse…")
+        self._qt_browse_btn.clicked.connect(self._on_browse_qt)
+        qt_row.addWidget(self._qt_browse_btn)
         layout.addLayout(qt_row)
 
         self._qt_info = QLabel("")
@@ -106,6 +108,76 @@ class SolverSettingDialog(QDialog):
         self._res_info.setStyleSheet("color: #888888; font-size: 11px;")
         layout.addWidget(self._res_info)
 
+        remote_title = QLabel("Remote (SSH + SLURM)")
+        remote_title.setStyleSheet("font-size: 13px; font-weight: bold;")
+        remote_title.setToolTip(
+            "Run the solver on a remote cluster: upload GDML + run.mac, submit "
+            "an sbatch job, poll its state, then pull the results back.")
+        layout.addWidget(remote_title)
+
+        cfg = get_remote_config()
+
+        self._remote_check = QCheckBox("Run solver remotely via SSH + SLURM")
+        self._remote_check.setChecked(cfg["enabled"])
+        layout.addWidget(self._remote_check)
+
+        host_row = QHBoxLayout()
+        host_row.addWidget(QLabel("Host"))
+        self._host_edit = QLineEdit(cfg["host"])
+        self._host_edit.setPlaceholderText("210.73.31.240")
+        host_row.addWidget(self._host_edit, 1)
+        host_row.addWidget(QLabel("Port"))
+        self._port_edit = QLineEdit(str(cfg["port"]))
+        self._port_edit.setFixedWidth(56)
+        host_row.addWidget(self._port_edit)
+        layout.addLayout(host_row)
+
+        user_row = QHBoxLayout()
+        user_row.addWidget(QLabel("User"))
+        self._user_edit = QLineEdit(cfg["user"])
+        user_row.addWidget(self._user_edit, 1)
+        layout.addLayout(user_row)
+
+        key_row = QHBoxLayout()
+        key_row.addWidget(QLabel("Key"))
+        self._key_edit = QLineEdit(cfg["key"] or default_remote_key())
+        self._key_edit.setPlaceholderText("~/.ssh/id_ed25519 (empty = ssh default)")
+        key_row.addWidget(self._key_edit, 1)
+        layout.addLayout(key_row)
+
+        wd_row = QHBoxLayout()
+        wd_row.addWidget(QLabel("Workdir"))
+        self._workdir_edit = QLineEdit(cfg["workdir"])
+        self._workdir_edit.setPlaceholderText("/share/home/<user>/easy2rad/runs")
+        wd_row.addWidget(self._workdir_edit, 1)
+        layout.addLayout(wd_row)
+
+        sv_row = QHBoxLayout()
+        sv_row.addWidget(QLabel("Solver"))
+        self._remote_solver_edit = QLineEdit(cfg["solver"])
+        self._remote_solver_edit.setPlaceholderText("/path/to/rad4space/build/rad4space")
+        sv_row.addWidget(self._remote_solver_edit, 1)
+        layout.addLayout(sv_row)
+
+        mod_row = QHBoxLayout()
+        mod_row.addWidget(QLabel("Modules"))
+        self._modules_edit = QLineEdit(cfg["modules"])
+        self._modules_edit.setPlaceholderText("geant4/11.4.3")
+        mod_row.addWidget(self._modules_edit, 1)
+        layout.addLayout(mod_row)
+
+        test_row = QHBoxLayout()
+        self._test_btn = QPushButton("Test connection")
+        self._test_btn.clicked.connect(self._on_test_connection)
+        test_row.addWidget(self._test_btn)
+        self._test_info = QLabel("")
+        self._test_info.setWordWrap(True)
+        self._test_info.setStyleSheet("color: #888888; font-size: 11px;")
+        test_row.addWidget(self._test_info, 1)
+        layout.addLayout(test_row)
+
+        self._remote_check.toggled.connect(self._apply_remote_state)
+
         note = QLabel(
             "Empty fields fall back to the auto-detected paths (results: the "
             "repository's solver/runs folder). Publishing tip: copy the "
@@ -130,6 +202,7 @@ class SolverSettingDialog(QDialog):
         self._qt_edit.textChanged.connect(self._update_info)
         self._res_edit.textChanged.connect(self._update_info)
         self._update_info()
+        self._apply_remote_state()
 
     def _on_browse(self):
         if os.name == "nt":
@@ -191,10 +264,58 @@ class SolverSettingDialog(QDialog):
             self._res_info.setText(
                 f"Empty: falls back to {default_results_root()}")
 
+    def _apply_remote_state(self):
+        on = self._remote_check.isChecked()
+        for w in (self._path_edit, self._browse_btn,
+                  self._qt_edit, self._qt_browse_btn):
+            w.setEnabled(not on)
+        for w in (self._host_edit, self._port_edit, self._user_edit,
+                  self._key_edit, self._workdir_edit, self._remote_solver_edit,
+                  self._modules_edit, self._test_btn):
+            w.setEnabled(on)
+
+    def _on_test_connection(self):
+        host = self._host_edit.text().strip()
+        user = self._user_edit.text().strip()
+        if not (host and user):
+            self._test_info.setText("❌ Host and User are required")
+            return
+        cfg = {
+            "host": host,
+            "port": self._port_edit.text().strip() or "22",
+            "user": user,
+            "key": self._key_edit.text().strip(),
+        }
+        self._test_info.setText("Testing…")
+        QApplication.processEvents()
+        try:
+            mods = self._modules_edit.text().strip()
+            remote = "hostname"
+            if mods:
+                remote = (f"module load {mods} 2>/dev/null; echo -n 'module ok'; "
+                          f"which geant4-config 2>/dev/null || echo -n ' (no geant4-config)'")
+            rc, out, err = ssh_exec(cfg, remote, timeout=30)
+            if rc == 0:
+                self._test_info.setText("✓ " + out.strip().replace("\n", " "))
+            else:
+                self._test_info.setText("❌ " + (err.strip() or f"exit {rc}"))
+        except Exception as e:  # noqa: BLE001
+            self._test_info.setText("❌ " + str(e))
+
     def _save(self):
         set_solver_path(self._path_edit.text().strip())
         set_qt_bin_dir(self._qt_edit.text())
         set_results_root(self._res_edit.text())
+        set_remote_config({
+            "enabled": self._remote_check.isChecked(),
+            "host": self._host_edit.text().strip(),
+            "port": self._port_edit.text().strip(),
+            "user": self._user_edit.text().strip(),
+            "key": self._key_edit.text().strip(),
+            "workdir": self._workdir_edit.text().strip(),
+            "solver": self._remote_solver_edit.text().strip(),
+            "modules": self._modules_edit.text().strip(),
+        })
         self.settings_saved.emit()
         self.close()
 

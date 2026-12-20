@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal
 
 from core.mac_builder import DEFAULT_EVENTS, MAX_EVENTS
+from core.solver_config import remote_enabled
 
 
 class _EventSpinBox(QSpinBox):
@@ -53,6 +54,9 @@ class CalculateSettingDialog(QDialog):
         n_events = calc.n_events if calc else 0
         self._dark = False
         self._cpu_count = os.cpu_count() or 4
+        # Remote (SSH) runs target the cluster's 256-core nodes, so the upper
+        # bound widens; the default shown stays this machine's core count.
+        self._max_threads = 256 if remote_enabled() else self._cpu_count
 
         self.setWindowTitle("Calculate Setting")
         self.setModal(False)
@@ -76,7 +80,7 @@ class CalculateSettingDialog(QDialog):
 
         grid.addWidget(QLabel("Thread count (CPU cores):"), 0, 0)
         self._spin = QSpinBox()
-        self._spin.setRange(1, self._cpu_count)
+        self._spin.setRange(1, self._max_threads)
         self._spin.setValue(n_threads if n_threads > 0 else self._cpu_count)
         grid.addWidget(self._spin, 0, 1)
 
@@ -97,6 +101,8 @@ class CalculateSettingDialog(QDialog):
 
         hint = QLabel(
             f"CPU cores on this machine: {self._cpu_count}.\n"
+            f"Max threads here: {self._max_threads}"
+            f"{' (remote SSH - cluster nodes up to 256 cores)' if self._max_threads > self._cpu_count else ''}.\n"
             "If you choose \"auto-split by CPU cores\" when running, it overrides the value here.\n"
             "Events (0 = auto): the number after /run/beamOn in the generated run.mac.\n"
             "It also shows live in the right-side \"Run Macro Preview\" panel.")

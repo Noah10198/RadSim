@@ -1,0 +1,123 @@
+# run control and verbosity
+/control/saveHistory
+/run/numberOfThreads 20
+/run/verbose 1
+/control/verbose 1
+/event/verbose 0
+/tracking/verbose 0
+
+# geometry setting
+/rad4space/gdml/SetGDMLFile 1gcm2.gdml
+
+# physics setting
+/rad4space/physics/SetPL QBBC
+/rad4space/physics/SetGlobalCut 0.7 mm
+
+# initialize (run options are frozen from this point)
+/run/initialize
+
+# primary particle source
+/gps/particle e-
+/gps/number 1
+/gps/ene/type Arb
+/gps/ene/diffspec 0
+# E in MeV: bin upper edge (histogram) or abscissa (point-wise); Geant4 default units.
+/gps/hist/type arb
+/gps/hist/point 0.123306 1.08616e+08
+/gps/hist/point 0.143933 1.01918e+08
+/gps/hist/point 0.168011 9.42481e+07
+/gps/hist/point 0.196711 8.52855e+07
+/gps/hist/point 0.228928 7.85372e+07
+/gps/hist/point 0.26723 7.02297e+07
+/gps/hist/point 0.309576 6.72001e+07
+/gps/hist/point 0.364117 6.00896e+07
+/gps/hist/point 0.425037 5.36664e+07
+/gps/hist/point 0.496683 4.86353e+07
+/gps/hist/point 0.579157 4.34221e+07
+/gps/hist/point 0.676056 3.88498e+07
+/gps/hist/point 0.789172 3.43886e+07
+/gps/hist/point 0.926642 2.9529e+07
+/gps/hist/point 1.06907 2.68086e+07
+/gps/hist/point 1.2553 2.30136e+07
+/gps/hist/point 1.46536 1.98326e+07
+/gps/hist/point 1.69857 1.72696e+07
+/gps/hist/point 1.99668 1.63504e+07
+/gps/hist/point 2.33097 1.24017e+07
+/gps/hist/point 2.7172 1.06552e+07
+/gps/hist/point 3.17628 9.51106e+06
+/gps/hist/point 3.56478 7.78951e+06
+/gps/hist/point 5.12455 5.10977e+06
+/gps/hist/point 5.98285 3.52266e+06
+/gps/hist/point 6.98438 2.76165e+06
+/gps/hist/point 8.15359 2.15348e+06
+/gps/hist/point 9.57017 1.67109e+06
+/gps/hist/point 11.112 1.3071e+06
+/gps/hist/point 12.9726 969551
+/gps/hist/point 15.1445 730819
+/gps/hist/point 17.6803 542089
+/gps/hist/point 20.5283 436437
+/gps/hist/point 24.0965 301471
+/gps/hist/point 28.1302 237189
+/gps/hist/point 32.3821 173140
+/gps/hist/point 37.2774 122609
+/gps/hist/point 42.9116 90794.2
+/gps/hist/point 48.823 64924.7
+/gps/hist/point 57.6691 48721.2
+/gps/hist/point 67.3268 34561.6
+/gps/hist/point 78.6021 24429.7
+/gps/hist/point 91.7664 17024.2
+/gps/hist/point 105.138 13517.4
+/gps/hist/point 123.325 9119.13
+/gps/hist/point 143.978 6503.62
+/gps/hist/point 168.091 4577.41
+/gps/hist/point 193.729 3220.05
+/gps/hist/point 204.682 3590.55
+/gps/hist/point 229.102 2342.39
+/gps/hist/point 261.885 1705.68
+/gps/hist/point 291.398 1251.06
+/gps/hist/point 349.481 922.575
+/gps/hist/point 408.008 655.621
+/gps/hist/point 479.952 471.899
+/gps/hist/point 552.196 347.644
+/gps/hist/point 640.16 243.423
+/gps/hist/point 747.364 173.916
+/gps/hist/point 875.55 134.735
+/gps/hist/inter Lin
+/gps/pos/type Surface
+/gps/pos/shape Sphere
+/gps/pos/centre 0 0 0 cm
+/gps/pos/radius 15 cm
+/gps/ang/type cos
+
+# real world volume scorer: Shielding_Shell_vol
+/score/create/realWorldLogVol Shielding_Shell_vol
+/score/quantity/energyDeposit q1 MeV
+/score/close
+/analysis/h1/create Shielding_Shell_vol_q1 Shielding_Shell_vol_q1 100 0.001 10 MeV
+/score/fill1D 0 Shielding_Shell_vol q1
+
+# real world volume scorer: Central_Si_Detector_vol
+/score/create/realWorldLogVol Central_Si_Detector_vol
+/score/quantity/energyDeposit q1 MeV
+/score/close
+/analysis/h1/create Central_Si_Detector_vol_q1 Central_Si_Detector_vol_q1 100 0.001 10 MeV
+/score/fill1D 1 Central_Si_Detector_vol q1
+
+# voxel (boxMesh) scoring: 3-D grid over the scored geometry
+/score/create/boxMesh Box
+# /score/mesh/boxSize takes the HALF extents of the box (mm -> cm)
+/score/mesh/boxSize 5.361 5.363 0.87 cm
+/score/mesh/nBin 21 21 20
+/score/mesh/translate/xyz 0 0 0 cm
+/score/quantity/volumeFlux q1
+/score/close
+
+# run
+/run/beamOn 500000
+
+# scoring output (dumped AFTER /run/beamOn - dumping before the run writes an all-zero file)
+# real world output
+/score/dumpAllQuantitiesToFile Shielding_Shell_vol out_Shielding_Shell_vol.csv
+/score/dumpAllQuantitiesToFile Central_Si_Detector_vol out_Central_Si_Detector_vol.csv
+# voxel output
+/score/dumpQuantityToFile Box q1 out_Box_q1.csv

@@ -500,6 +500,7 @@ class MainWindow(QMainWindow):
         # Multi-task running
         rm = self._run_manager
         rm.task_started.connect(self._on_task_started)
+        rm.task_state.connect(self._on_task_state)
         rm.task_progress.connect(self._on_task_progress)
         rm.task_finished.connect(self._on_task_finished)
         rm.all_finished.connect(self._on_all_finished)
@@ -1325,6 +1326,16 @@ class MainWindow(QMainWindow):
             self._task_monitor.set_busy(True)
             self._task_monitor.update_task_status(name, "running", 0)
         self._update_status_button()
+
+    def _on_task_state(self, name: str, status: str):
+        """Mid-run status transition (remote SLURM PENDING -> queued, etc.)."""
+        self._project_tree.set_task_status(name, status)
+        if status == "queued":
+            self._status_label.setText(f"Queued: {name}")
+        if self._run_launcher:
+            self._run_launcher.update_task_status(name, status)
+        if self._task_monitor:
+            self._task_monitor.update_task_status(name, status, 0)
 
     def _on_task_progress(self, name: str, percent: int):
         if self._task_monitor:

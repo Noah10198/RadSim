@@ -17,6 +17,14 @@ APP_NAME = "RadSim"
 KEY_EXECUTABLE = "solver/executable"
 KEY_QT_BIN = "solver/qt_bin_dir"
 KEY_RESULTS_ROOT = "solver/results_root"
+KEY_REMOTE_ENABLED = "solver/remote_enabled"
+KEY_REMOTE_HOST = "solver/remote_host"
+KEY_REMOTE_PORT = "solver/remote_port"
+KEY_REMOTE_USER = "solver/remote_user"
+KEY_REMOTE_KEY = "solver/remote_key"
+KEY_REMOTE_WORKDIR = "solver/remote_workdir"
+KEY_REMOTE_SOLVER = "solver/remote_solver"
+KEY_REMOTE_MODULES = "solver/remote_modules"
 
 # Well-known Qt bin directories on this dev machine, used only as a fallback
 # probe. A real deployment points the setting at the Qt that the solver was
@@ -125,3 +133,42 @@ def runtime_dll_dirs() -> "list[str]":
         if os.path.isdir(d) and d not in dirs:
             dirs.append(d)
     return dirs
+
+
+def default_remote_key() -> str:
+    """Conventional local identity file for the remote host (display default)."""
+    return os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
+
+
+def get_remote_config() -> "dict":
+    """Remote (SSH + SLURM) run settings, or the empty defaults. `enabled` is
+    the master switch: when False, RunManager falls back to the local solver."""
+    settings = QSettings(APP_ORG, APP_NAME)
+    return {
+        "enabled": bool(settings.value(KEY_REMOTE_ENABLED, False, type=bool)),
+        "host": str(settings.value(KEY_REMOTE_HOST, "") or ""),
+        "port": int(settings.value(KEY_REMOTE_PORT, 22) or 22),
+        "user": str(settings.value(KEY_REMOTE_USER, "") or ""),
+        "key": str(settings.value(KEY_REMOTE_KEY, "") or ""),
+        "workdir": str(settings.value(KEY_REMOTE_WORKDIR, "") or ""),
+        "solver": str(settings.value(KEY_REMOTE_SOLVER, "") or ""),
+        "modules": str(settings.value(KEY_REMOTE_MODULES, "") or ""),
+    }
+
+
+def set_remote_config(cfg: dict) -> None:
+    """Persist the remote run settings (each key writes/clears its own entry)."""
+    settings = QSettings(APP_ORG, APP_NAME)
+    settings.setValue(KEY_REMOTE_ENABLED, bool(cfg.get("enabled", False)))
+    settings.setValue(KEY_REMOTE_HOST, str(cfg.get("host", "") or ""))
+    settings.setValue(KEY_REMOTE_PORT, int(cfg.get("port", 22) or 22))
+    settings.setValue(KEY_REMOTE_USER, str(cfg.get("user", "") or ""))
+    settings.setValue(KEY_REMOTE_KEY, str(cfg.get("key", "") or ""))
+    settings.setValue(KEY_REMOTE_WORKDIR, str(cfg.get("workdir", "") or ""))
+    settings.setValue(KEY_REMOTE_SOLVER, str(cfg.get("solver", "") or ""))
+    settings.setValue(KEY_REMOTE_MODULES, str(cfg.get("modules", "") or ""))
+
+
+def remote_enabled() -> bool:
+    """True when the user opted into remote (SSH + SLURM) solver execution."""
+    return get_remote_config()["enabled"]
