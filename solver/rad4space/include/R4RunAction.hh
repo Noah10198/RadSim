@@ -48,8 +48,9 @@ class R4RunAction : public G4UserRunAction
                          G4double x, G4double y, G4double z);
 
     // Atomically elects the single recorder thread for this run.
-    // Returns true exactly once (for the winner).
-    G4bool ClaimRecorder();
+    // Returns true exactly once per run (for the winner).
+    static unsigned long long CurrentRunSerial();
+    G4bool ClaimRecorder(unsigned long long runSerial);
 
     // True once the store reached a cap; the stepping action can then stop
     // calling RecordTrajPoint entirely.

@@ -37,7 +37,8 @@ namespace
   //   Reader: master's EndOfRunAction, after the whole run has finished, so
   //   no locking is needed around the vector itself.
   std::vector<R4TrajPoint> gTraj;
-  std::atomic<bool> gRecorderTaken{false};
+  std::atomic<unsigned long long> gRunSerial{0};
+  std::atomic<unsigned long long> gRecorderRun{0};
   G4bool gStop = false;
   G4int  gEventCount = 0;
   G4int  gLastEventID = -1;
@@ -84,7 +85,8 @@ void R4RunAction::BeginOfRunAction(const G4Run* /*run*/)
   if (IsMaster())
   {
     gTraj.clear();
-    gRecorderTaken = false;
+    gRecorderRun.store(0);
+    gRunSerial.fetch_add(1);
     gStop = false;
     gEventCount = 0;
     gLastEventID = -1;
@@ -120,11 +122,19 @@ void R4RunAction::EndOfRunAction(const G4Run* run)
 
 //....oooOO0OOooo........oooOO0OOooo........oooOO0OOooo........oooOO0OOooo......
 
-G4bool R4RunAction::ClaimRecorder()
+unsigned long long R4RunAction::CurrentRunSerial()
 {
-  // Atomically set the "taken" flag and return its previous value.
-  // Exactly one caller (the first) sees false and becomes the recorder.
-  return !gRecorderTaken.exchange(true);
+  return gRunSerial.load();
+}
+
+//....oooOO0OOooo........oooOO0OOooo........oooOO0OOooo........oooOO0OOooo......
+
+G4bool R4RunAction::ClaimRecorder(unsigned long long runSerial)
+{
+  // Atomically elect exactly one recorder per run. The stored run serial
+  // prevents a previous run's winner from keeping the role after reset.
+  unsigned long long expected = 0;
+  return gRecorderRun.compare_exchange_strong(expected, runSerial);
 }
 
 //....oooOO0OOooo........oooOO0OOooo........oooOO0OOooo........oooOO0OOooo......

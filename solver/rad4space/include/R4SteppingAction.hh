@@ -33,6 +33,7 @@ class R4SteppingAction : public G4UserSteppingAction
   private:
     R4RunAction* fRunAction = nullptr;
     G4bool fIsRecorder = false;   // true once this thread won ClaimRecorder()
+    unsigned long long fRecorderRunSerial = 0;
 };
 
 #endif
