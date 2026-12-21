@@ -351,5 +351,5 @@ Stored through `QSettings` (`RadSim/RadSim`):
 - [GMSH](https://gmsh.info/) — Finite element mesh generator
 - [VTK](https://vtk.org/) — Visualization Toolkit
 - [PythonOCC](https://github.com/tpaviot/pythonocc-core) — Python bindings for OCC
-- [Geant4](https://geant4.web.cern.ch/) — GDML geometry format
+- [Geant4](https://geant4.web.cern.ch/) — GEometry ANd Tracking 4, a toolkit for simulating the passage of particles through matter (GDML geometry format)
 - [CodeBuddy](https://www.codebuddy.ai/) & [DeepSeek](https://deepseek.com/) — AI-assisted development throughout this project

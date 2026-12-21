@@ -346,5 +346,5 @@ MyProject/
 - [GMSH](https://gmsh.info/) —— 有限元网格生成器
 - [VTK](https://vtk.org/) —— 可视化工具包
 - [PythonOCC](https://github.com/tpaviot/pythonocc-core) —— OCC 的 Python 绑定
-- [Geant4](https://geant4.web.cern.ch/) —— GDML 几何格式
+- [Geant4](https://geant4.web.cern.ch/) —— GEometry ANd Tracking 4，粒子穿过物质过程的模拟工具包（GDML 几何格式）
 - [CodeBuddy](https://www.codebuddy.ai/) 与 [DeepSeek](https://deepseek.com/) —— 本项目开发过程中的 AI 辅助
