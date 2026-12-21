@@ -133,6 +133,7 @@ class RemoteRunWorker(QThread):
             self._submit()
             self._poll()
         except Exception as e:  # noqa: BLE001 - report any failure up to the UI
+            self._write_error_log(f"Remote run failed: {e}\n")
             self._emit_finished("failed", str(e))
 
     # ---- steps ----
@@ -203,6 +204,21 @@ class RemoteRunWorker(QThread):
                     self._download()
                     self._emit_finished("completed", "")
                 else:
+                    # Pull the remote workdir even on failure so the SLURM
+                    # output (slurm-<jobid>.out) becomes run.log and the GUI
+                    # can show why the job failed.
+                    try:
+                        self._download()
+                    except Exception as exc:  # noqa: BLE001
+                        self._write_error_log(
+                            f"Remote job failed: {status}\n"
+                            f"Could not retrieve remote log: {exc}\n")
+                    if not os.path.isfile(os.path.join(self._local_work,
+                                                       "run.log")):
+                        self._write_error_log(
+                            f"Remote job failed: {status}\n"
+                            f"No slurm-{self._job_id}.out was returned from "
+                            f"the remote work directory.\n")
                     self._emit_finished("failed", status)
                 return
             if state != last_state:
@@ -253,6 +269,16 @@ class RemoteRunWorker(QThread):
             src = os.path.join(self._local_work, cands[0]) if cands else ""
         if src:
             self._replace_robust(src, os.path.join(self._local_work, "run.log"))
+
+    def _write_error_log(self, text: str) -> None:
+        """Ensure a local run.log exists for failures before the SLURM log."""
+        try:
+            os.makedirs(self._local_work, exist_ok=True)
+            with open(os.path.join(self._local_work, "run.log"), "w",
+                      encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        except OSError:
+            pass
 
     @staticmethod
     def _replace_robust(src: str, dst: str) -> None:
